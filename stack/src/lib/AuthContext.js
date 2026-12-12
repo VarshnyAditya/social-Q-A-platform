@@ -15,6 +15,20 @@ export const AuthProvider = ({ children }) => {
     if (stored) setUser(JSON.parse(stored));
   }, []);
 
+  // The axios interceptor fires this when the server says the session is
+  // no longer valid (banned / revoked / expired). Drop the in-memory user so
+  // the UI falls back to the logged-out state, and tell the person why.
+  useEffect(() => {
+    const onSessionInvalid = (event) => {
+      setUser(null);
+      toast.error(event.detail?.message || "Your session has ended. Please log in again.", {
+        toastId: "session-invalid",
+      });
+    };
+    window.addEventListener("auth:session-invalid", onSessionInvalid);
+    return () => window.removeEventListener("auth:session-invalid", onSessionInvalid);
+  }, []);
+
   // Online/offline: ping the backend every 20s while logged in so other
   // users can see this account as "online" (see server/utils/onlineStatus.js
   // for how the threshold is applied). No websockets — just a heartbeat.

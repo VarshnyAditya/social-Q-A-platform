@@ -12,6 +12,10 @@ const userschema = mongoose.Schema({
   role: { type: String, enum: ["user", "admin"], default: "user" },
   // Suspended accounts can't log in — set/cleared from the admin panel.
   banned: { type: Boolean, default: false },
+  // Embedded in every JWT as `tv`. Incrementing it revokes all previously
+  // issued tokens (ban, password reset, "log out everywhere"). Missing on
+  // old documents == 0, so existing sessions are unaffected until first bump.
+  tokenVersion: { type: Number, default: 0 },
   friends: { type: [String], default: [] },
   friendRequestsSent: { type: [String], default: [] },
   friendRequestsReceived: { type: [String], default: [] },
@@ -26,8 +30,22 @@ const userschema = mongoose.Schema({
   // unset means a user with no real activity correctly reads as offline.
   lastActiveAt: { type: Date, default: null },
   lastPasswordReset: { type: Date, default: null },
+  // LEGACY plaintext OTP (was shared by the reset and language flows). No
+  // longer read or written; kept so old documents load. Run
+  // scripts/clearLegacyOtp.js once after deploying to wipe leftovers.
   otp: { type: String, default: null },
   otpExpiry: { type: Date, default: null },
+  // Password reset: keyed hash of the emailed OTP + expiry + wrong-guess counter.
+  resetOtpHash: { type: String, default: null },
+  resetOtpExpiry: { type: Date, default: null },
+  resetOtpAttempts: { type: Number, default: 0 },
+  // Issued by verify-otp, presented to reset-password-otp. Hashed, single-use, 10 minutes.
+  resetTokenHash: { type: String, default: null },
+  resetTokenExpiry: { type: Date, default: null },
+  // Language change has its own OTP state so the two flows can't be confused.
+  langOtpHash: { type: String, default: null },
+  langOtpExpiry: { type: Date, default: null },
+  langOtpAttempts: { type: Number, default: 0 },
   // NEW: Task 6 — multi-language support
   preferredLanguage: {
     type: String,

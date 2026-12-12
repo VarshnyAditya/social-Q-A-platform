@@ -3,13 +3,10 @@ import user from "../models/auth.js";
 import question from "../models/question.js";
 import socialpost from "../models/social.js";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import { UAParser } from "ua-parser-js";
-import { sendOTPEmail } from "../utils/mailer.js";
-
-const generateOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-};
+import { signAuthToken } from "../utils/tokens.js";
+import { sendAppError } from "../utils/AppError.js";
+import * as passwordReset from "../services/passwordResetService.js";
 
 // ---- Task 5: login environment detection ----
 const getClientIp = (req) => {
@@ -74,11 +71,7 @@ export const Signup = async (req, res) => {
     const newuser = await user.create({
       name, email, password: hashpassword, phone: phone || "",
     });
-    const token = jwt.sign(
-      { email: newuser.email, id: newuser._id },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d", algorithm: "HS256" }
-    );
+    const token = signAuthToken(newuser);
     const safeUser = await user.findById(newuser._id).select(SAFE_OWN_PROFILE_FIELDS);
     res.status(200).json({ data: safeUser, token });
   } catch (error) {
@@ -109,11 +102,7 @@ export const Login = async (req, res) => {
     // ---- Direct access for all browsers and devices — OTP is only required
     // at signup and password reset, not on ordinary login. ----
     await recordLogin(exisitinguser._id, env);
-    const token = jwt.sign(
-      { email: exisitinguser.email, id: exisitinguser._id },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d", algorithm: "HS256" }
-    );
+    const token = signAuthToken(exisitinguser);
     const updatedUser = await user.findById(exisitinguser._id).select(SAFE_OWN_PROFILE_FIELDS);
     res.status(200).json({ data: updatedUser, token });
   } catch (error) {
@@ -216,121 +205,49 @@ export const updateprofile = async (req, res) => {
   }
 };
 
-// STEP 1: Send OTP
+// Password reset: thin HTTP layer over services/passwordResetService.js.
+// Request bodies are validated by validateBody(...) in routes/auth.js.
+
+// STEP 1: send OTP
 export const sendOTP = async (req, res) => {
-  const { identifier } = req.body;
-
-  console.log("=== SEND OTP DEBUG ===");
-  console.log("Identifier received:", identifier);
-
-  if (!identifier) {
-    return res.status(400).json({ message: "Email or phone number is required" });
-  }
-
   try {
-    const existingUser = await user.findOne({
-      $or: [{ email: identifier }, { phone: identifier }],
-    });
-
-    console.log("User found:", existingUser ? existingUser.name : "NOT FOUND");
-    console.log("User email:", existingUser ? existingUser.email : "N/A");
-    console.log("User phone in DB:", existingUser ? existingUser.phone : "N/A");
-
-    if (!existingUser) {
-      return res.status(404).json({ message: "No account found with this email or phone number" });
-    }
-
-    // Check 1-per-day limit
-    if (existingUser.lastPasswordReset) {
-      const lastReset = new Date(existingUser.lastPasswordReset);
-      const now = new Date();
-      console.log("Last reset date:", lastReset.toDateString());
-      console.log("Today:", now.toDateString());
-      const isSameDay =
-        lastReset.getFullYear() === now.getFullYear() &&
-        lastReset.getMonth() === now.getMonth() &&
-        lastReset.getDate() === now.getDate();
-      console.log("Is same day (limit hit):", isSameDay);
-      if (isSameDay) {
-        return res.status(429).json({
-          message: "You can use this option only one time per day.",
-        });
-      }
-    }
-
-    const otp = generateOTP();
-    const otpExpiry = new Date(Date.now() + 10 * 60 * 1000);
-
-    await user.findByIdAndUpdate(existingUser._id, { otp, otpExpiry });
-    console.log("OTP saved to DB:", otp);
-
-    await sendOTPEmail(existingUser.email, otp, existingUser.name);
-    console.log("OTP email sent to:", existingUser.email);
-
-    res.status(200).json({
-      message: "OTP sent to your registered email address",
-      maskedEmail: existingUser.email.replace(/(.{1})(.*)(@.*)/, (_, a, b, c) =>
-        a + "*".repeat(Math.max(b.length, 3)) + c
-      ),
-      userId: existingUser._id,
-    });
+    const { maskedEmail, userId } = await passwordReset.requestReset(req.body.identifier);
+    res.status(200).json({ message: "OTP sent to your registered email address", maskedEmail, userId });
   } catch (error) {
-    console.log("Send OTP error:", error.message);
-    console.log("Full error:", error);
+    if (sendAppError(res, error)) return;
+    console.error("Send OTP error:", error.message);
     res.status(500).json({ message: "Failed to send OTP. Check your email config." });
   }
 };
 
-// STEP 2: Verify OTP
+// STEP 2: verify OTP -> single-use reset token (valid 10 minutes)
 export const verifyOTP = async (req, res) => {
-  const { userId, otp } = req.body;
-  if (!userId || !otp) {
-    return res.status(400).json({ message: "User ID and OTP are required" });
-  }
   try {
-    const existingUser = await user.findById(userId);
-    if (!existingUser) return res.status(404).json({ message: "User not found" });
-    if (!existingUser.otp || !existingUser.otpExpiry) {
-      return res.status(400).json({ message: "No OTP found. Please request a new one." });
-    }
-    if (new Date() > new Date(existingUser.otpExpiry)) {
-      return res.status(400).json({ message: "OTP has expired. Please request a new one." });
-    }
-    if (existingUser.otp !== otp.trim()) {
-      return res.status(400).json({ message: "Incorrect OTP. Please try again." });
-    }
-    await user.findByIdAndUpdate(userId, { otp: null, otpExpiry: null });
-    res.status(200).json({ message: "OTP verified successfully", userId });
+    const { resetToken } = await passwordReset.verifyOtp(req.body.userId, req.body.otp);
+    res.status(200).json({ message: "OTP verified successfully", userId: req.body.userId, resetToken });
   } catch (error) {
+    if (sendAppError(res, error)) return;
     res.status(500).json({ message: "Something went wrong" });
   }
 };
 
-// STEP 3: Reset password after OTP verified
+// STEP 3: reset the password (requires the token from step 2)
 export const resetPasswordAfterOTP = async (req, res) => {
-  const { userId, newPassword } = req.body;
-  if (!userId || !newPassword) {
-    return res.status(400).json({ message: "User ID and new password are required" });
-  }
-  const lettersOnly = /^[a-zA-Z]+$/;
-  if (!lettersOnly.test(newPassword)) {
-    return res.status(400).json({ message: "Password must contain only uppercase and lowercase letters." });
-  }
-  if (newPassword.length < 6) {
-    return res.status(400).json({ message: "Password must be at least 6 characters." });
-  }
   try {
-    const existingUser = await user.findById(userId);
-    if (!existingUser) return res.status(404).json({ message: "User not found" });
-    if (existingUser.otp !== null) {
-      return res.status(403).json({ message: "OTP not verified. Please verify OTP first." });
-    }
-    const hashedPassword = await bcrypt.hash(newPassword, 12);
-    await user.findByIdAndUpdate(userId, {
-      password: hashedPassword,
-      lastPasswordReset: new Date(),
-    });
-    res.status(200).json({ message: "Password reset successful", name: existingUser.name });
+    const { name } = await passwordReset.resetPassword(req.body);
+    res.status(200).json({ message: "Password reset successful", name });
+  } catch (error) {
+    if (sendAppError(res, error)) return;
+    res.status(500).json({ message: "Something went wrong" });
+  }
+};
+
+// POST /user/logout-all — revokes every token issued to the caller so far
+// (all devices) by bumping their token version.
+export const logoutAll = async (req, res) => {
+  try {
+    await user.findByIdAndUpdate(req.userid, { $inc: { tokenVersion: 1 } });
+    res.status(200).json({ message: "Logged out of all devices" });
   } catch (error) {
     res.status(500).json({ message: "Something went wrong" });
   }

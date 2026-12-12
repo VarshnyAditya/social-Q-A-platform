@@ -1,11 +1,9 @@
 import user from "../models/auth.js";
 import { sendOTPEmail } from "../utils/mailer.js";
+import { sendAppError } from "../utils/AppError.js";
+import { issueOtp, verifyAndConsumeOtp } from "../services/otpService.js";
 
 const SUPPORTED_LANGUAGES = ["en", "es", "hi", "pt", "zh", "fr"];
-
-const generateOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-};
 
 // Masks an email for display, e.g. "john.doe@gmail.com" -> "j***@gmail.com"
 // (inlined here since utils/sms.js, which used to own this helper, was removed)
@@ -43,14 +41,8 @@ export const requestLanguageChangeOTP = async (req, res) => {
       return res.status(400).json({ message: "No registered email found for verification." });
     }
 
-    const otp = generateOTP();
-    const otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
-    await user.findByIdAndUpdate(existingUser._id, {
-      otp,
-      otpExpiry,
-      pendingLanguage: targetLanguage,
-    });
+    // Own OTP state (never the password-reset fields), stored hashed.
+    const otp = await issueOtp(existingUser._id, "language", { pendingLanguage: targetLanguage });
 
     await sendOTPEmail(
       existingUser.email,
@@ -73,35 +65,17 @@ export const requestLanguageChangeOTP = async (req, res) => {
 // STEP 2: verify OTP -> actually apply the language switch
 export const verifyLanguageChangeOTP = async (req, res) => {
   const userId = req.userid;
-  const { otp } = req.body;
-
-  if (!otp) return res.status(400).json({ message: "OTP is required." });
+  const { otp } = req.body; // validated by validateBody(languageOtpSchema)
 
   try {
-    const existingUser = await user.findById(userId);
-    if (!existingUser) return res.status(404).json({ message: "User not found." });
-
-    if (!existingUser.otp || !existingUser.otpExpiry || !existingUser.pendingLanguage) {
-      return res.status(400).json({ message: "No pending language change. Please try again." });
-    }
-    if (new Date() > new Date(existingUser.otpExpiry)) {
-      return res.status(400).json({ message: "OTP has expired. Please request a new one." });
-    }
-    if (existingUser.otp !== otp.trim()) {
-      return res.status(400).json({ message: "Incorrect OTP. Please try again." });
-    }
-
-    const newLanguage = existingUser.pendingLanguage;
-
-    await user.findByIdAndUpdate(userId, {
-      preferredLanguage: newLanguage,
-      otp: null,
-      otpExpiry: null,
+    // Attempt-limited, expiring, single-use (see services/otpService.js).
+    const before = await verifyAndConsumeOtp(userId, "language", otp, (doc) => ({
+      preferredLanguage: doc.pendingLanguage,
       pendingLanguage: null,
-    });
-
-    res.status(200).json({ message: "Language updated successfully.", preferredLanguage: newLanguage });
+    }));
+    res.status(200).json({ message: "Language updated successfully.", preferredLanguage: before.pendingLanguage });
   } catch (error) {
+    if (sendAppError(res, error)) return;
     console.error("verifyLanguageChangeOTP error:", error.message);
     res.status(500).json({ message: "Failed to verify OTP." });
   }

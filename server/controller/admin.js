@@ -303,7 +303,7 @@ export const banUser = async (req, res) => {
     if (String(id) === String(req.userid)) {
       return res.status(400).json({ message: "You can't ban yourself" });
     }
-    const found = await user.findByIdAndUpdate(id, { banned: true }, { new: true }).select(
+    const found = await user.findByIdAndUpdate(id, { banned: true, $inc: { tokenVersion: 1 } }, { new: true }).select(
       "name email role banned"
     );
     if (!found) return res.status(404).json({ message: "User not found" });
