@@ -27,6 +27,8 @@ export default function ForgotPassword() {
   const [stage, setStage] = useState<Stage>("identifier");
 
   const [userId, setUserId] = useState("");
+  // Single-use token returned by verify-otp; required by the final reset call.
+  const [resetToken, setResetToken] = useState("");
   const [maskedEmail, setMaskedEmail] = useState("");
   const [otpDigits, setOtpDigits] = useState(["", "", "", "", "", ""]);
   const [otpError, setOtpError] = useState("");
@@ -103,7 +105,8 @@ export default function ForgotPassword() {
     }
     setLoading(true);
     try {
-      await axiosInstance.post("/user/verify-otp", { userId, otp });
+      const verifyRes = await axiosInstance.post("/user/verify-otp", { userId, otp });
+      setResetToken(verifyRes.data.resetToken);
       setPassword(generatePassword(12));
       setStage("password");
     } catch (err: any) {
@@ -143,6 +146,7 @@ export default function ForgotPassword() {
     try {
       const res = await axiosInstance.post("/user/reset-password-otp", {
         userId,
+        resetToken,
         newPassword: password,
       });
       setFinalUserName(res.data.name);
